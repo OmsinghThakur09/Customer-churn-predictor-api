@@ -13,15 +13,15 @@ from dotenv import load_dotenv
 
 # Make src/ importable when running from project root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GROQ_MODEL = "llama-3.1-8b-instant"  # Groq cloud model
-from src.predict import run_prediction
+load_dotenv()
+GROQ_MODEL = os.getenv("GROQ_MODEL")  # Groq cloud model
+from src.predict import load_artifacts, run_prediction, run_batch_prediction
 
 from api.schemas import (
     CustomerInput, PredictionResponse,
     WhatIfInput, WhatIfResponse, BatchInput, BatchSummary, BatchPredictionResponse
 )
 
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:  %(message)s")
 logger = logging.getLogger(__name__)
@@ -38,7 +38,10 @@ async def lifespan(app: FastAPI):
         Code after `yield` runs at shutdown.
     """
     global groq_client
-
+    
+    load_artifacts()
+    logger.info("  ✅ ML model, preprocessor, and SHAP explainer loaded")
+    
     api_key = os.getenv("GROQ_API_KEY")
     if api_key:
         groq_client = Groq(api_key=api_key)
@@ -68,7 +71,7 @@ app = FastAPI(
     - What-If simulator for retention strategy testing
     - Batch endpoint for CRM integration
     """,
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 
@@ -153,7 +156,7 @@ def _fallback_explanation(prediction: dict) -> str:
     prob = prediction["churn_probability"]
     risk = prediction["risk_level"]
     factors = prediction.get("top_factors", [])
-    driver = factors[0]["feature"] if factors else "multiple factors"
+    driver = factors[0]["feature_names"] if factors else "multiple factors"
     return (
         f"Model predicts {prob:.1%} churn probability ({risk} risk). "
         f"Primary driver: '{driver}'. "
@@ -177,7 +180,7 @@ async def health():
 
 # predict endpoint
 @app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
-async def predict_single(customer: CustomerInput):
+async def predict_single(customer: CustomerInput, explain: bool = True):
     """
     predict churn probability for one customer.
     :param customer: customer dict
@@ -190,7 +193,11 @@ async def predict_single(customer: CustomerInput):
 
         result = run_prediction(customer_dict)
         # result['churn_probability'] = "{.1%}".format(result['churn_probability'])
-        result['explanation'] = get_grok_explanation(result, customer_dict)
+        result['explanation'] = (
+            get_grok_explanation(result, customer_dict)
+            if explain
+            else _fallback_explanation(result)
+        )
 
         return result
 
@@ -271,16 +278,13 @@ async def predict_whatif(request: WhatIfInput):
 @app.post("/predict/batch", response_model=BatchPredictionResponse, tags=["Prediction"])
 async def predict_batch(batch: BatchInput):
     """
-    Score up to 100 customers in a single request
+    Score up to 100 customers in a single vectorized pass
     """
-    predictions = []
-    errors = []
+    try:
+        customer_dicts = [c.model_dump() for c in batch.customers]
+        predictions = run_batch_prediction(customer_dicts)
 
-    for i, customer in enumerate(batch.customers):
-        try:
-            customer_dict = customer.model_dump()
-            result = run_prediction(customer_dict)
-
+        for result, customer_dict in zip(predictions, customer_dicts):
             # Only call Groq if client explicitly requested explanations
             # Default: skip Groq → 100x faster batch processing
             if batch.include_explanations:
@@ -289,64 +293,55 @@ async def predict_batch(batch: BatchInput):
                 explanation = _fallback_explanation(result)
 
             result['explanation'] = explanation
-            predictions.append(result)
 
-        except Exception as e:
-            # execution must be continued even thought one bas customer encountered
-            logger.error(f"Batch error on customer index {i} (id = {customer.customer_id}: {e}")
-            errors.append({"index": i, "customer_id": customer.customer_id, "error": e})
+        # executive summary
+        critical_risk = [
+            (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'CRITICAL'
+        ]
+        high_risk = [
+            (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'HIGH'
+        ]
+        medium_risk = [p for p in predictions if p['risk_level'] == "MEDIUM"]
+        low_risk = [p for p in predictions if p['risk_level'] == "LOW"]
 
-    if not predictions:
-        raise HTTPException(status_code=500, detail="All customers in batch failed processing")
+        # Average churn probability across all customers
+        avg_prob = sum(p['churn_probability'] for p in predictions) / len(predictions)
 
-    # executive summary
-
-    critical_risk = [
-        (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'CRITICAL'
-    ]
-    high_risk = [
-        (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'HIGH'
-    ]
-    medium_risk = [p for p in predictions if p['risk_level'] == "MEDIUM"]
-    low_risk = [p for p in predictions if p['risk_level'] == "LOW"]
-
-    # Average churn probability across all customers
-    avg_prob = sum(p['churn_probability'] for p in predictions) / len(predictions)
-
-    # Revenue at risk = sum(MonthlyCharges × 12) for HIGH risk customers only
-    # Logic: if they churn, we lose their annual spend
-    # Using input charges (not from prediction result — more reliable)
-    critical_risk_charges = [c.MonthlyCharges for _, c in critical_risk]
-    high_risk_charges = [c.MonthlyCharges for _, c in high_risk]
-    total_revenue_at_risk = (sum(charge * 12 for charge in critical_risk_charges)
-                             + sum(charge * 12 for charge in high_risk_charges))
-
-    # Top churn drivers: collect top-2 SHAP features per customer, find most common
-    all_drivers = []
-    for p in predictions:
-        all_drivers.extend([f['feature'] for f in p['top_factors'][:2]])
-    top_drivers = [driver for driver, _ in Counter(all_drivers).most_common(5)]
-
-    summary = BatchSummary(
-        total_customers=len(predictions),
-        critical_risk_count=len(critical_risk),
-        high_risk_count=len(high_risk),
-        medium_risk_count=len(medium_risk),
-        low_risk_count=len(low_risk),
-        average_churn_probability=round(avg_prob, 4),
-        total_annual_revenue_at_risk=round(total_revenue_at_risk, 2),
-        top_churn_drivers=top_drivers
-    )
-
-    logger.info(
-            f"Batch complete: {len(predictions)} | "
-            f"High risk: {len(high_risk) + len(critical_risk)} | Revenue at risk: ${total_revenue_at_risk:,.2f}"
+        # Revenue at risk = sum(MonthlyCharges × 12) for HIGH risk customers only
+        # Logic: if they churn, we lose their annual spend
+        # Using input charges (not from prediction result — more reliable)
+        total_revenue_at_risk = (
+            sum(c.MonthlyCharges * 12 for _, c in critical_risk)
+            + sum(c.MonthlyCharges * 12 for _, c in high_risk)
         )
 
-    return BatchPredictionResponse(
-        predictions=predictions,
-        summary=summary
-    )
+        # Top churn drivers: collect top-2 SHAP features per customer, find most common
+        all_drivers = []
+        for p in predictions:
+            all_drivers.extend([f['feature_names'] for f in p['top_factors'][:2]])
+        top_drivers = [driver for driver, _ in Counter(all_drivers).most_common(5)]
+
+        summary = BatchSummary(
+            total_customers=len(predictions),
+            critical_risk_count=len(critical_risk),
+            high_risk_count=len(high_risk),
+            medium_risk_count=len(medium_risk),
+            low_risk_count=len(low_risk),
+            average_churn_probability=round(avg_prob, 4),
+            total_annual_revenue_at_risk=round(total_revenue_at_risk, 2),
+            top_churn_drivers=top_drivers
+        )
+
+        return BatchPredictionResponse(
+                predictions=predictions,
+                summary=summary
+            )
+    
+    except Exception as e:
+        logger.error(f"Batch prediction error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    
 
 
 if __name__ == "__main__":

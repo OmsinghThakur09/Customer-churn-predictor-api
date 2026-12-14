@@ -50,7 +50,7 @@ class CustomerInput(BaseModel):
 
 
 class ShapFactor(BaseModel):
-    feature: str
+    feature_names: str
     impact: str
     direction: str
 
