@@ -1,10 +1,12 @@
 # src/predict.py
 
 import json
+from functools import lru_cache
+from pathlib import Path
+import joblib
 import numpy as np
 import pandas as pd
 import joblib
-from pathlib import Path
 from src.preprocess import load_preprocessor, prepare_dataframe
 
 # paths
@@ -17,13 +19,20 @@ DATA_DIR = BASE_DIR / "data" / "processed"
 
 
 # loading models and metadata
+@lru_cache(maxsize=1)
 def load_artifacts() -> tuple:
+    """Load artifacts once and cache in memory across all API requests."""
     preprocessor = load_preprocessor(str(MODELS_DIR / "preprocessor.pkl"))
     model = joblib.load(MODELS_DIR / "churn_model.pkl")
     shap_explainer = joblib.load(MODELS_DIR / "shap_explainer.pkl")
 
     with open(MODELS_DIR / "model_metadata.json", "r") as f:
         metadata = json.load(f)
+
+    feature_names = metadata.get("feature_names", [])
+    if not feature_names:
+        feature_names = pd.read_csv(DATA_DIR / "feature_names.csv").iloc[:,0].tolist()
+    metadata["feature_names"] = feature_names
 
     return preprocessor, model, shap_explainer, metadata
 
@@ -44,58 +53,22 @@ def get_risk_level(probability: float, threshold: float) -> str:
     """
     if probability >= 0.80:
         return "CRITICAL"
-    elif 0.79 >= probability >= 0.60:
+    elif probability >= 0.60:
         return "HIGH"
-    elif 0.59 >= probability >= threshold:
+    elif probability >= threshold:
         return "MEDIUM"
-    else:
-        return "LOW"
+    return "LOW"
 
 
-# preprocess the input customer dict
-def preprocess_input(customer_dict: dict, preprocessor) -> np.ndarray:
-    df = prepare_dataframe(pd.DataFrame([customer_dict]))
-    processed = preprocessor.transform(df)
-    return processed
-
-
-# predict probability of churn for input customer
-def predict_churn(processed_input: np.ndarray,
-                  model,
-                  threshold: float) -> tuple:
-    proba_array = model.predict_proba(processed_input)
-
-    probability = float(proba_array[0][1])
-    risk_level = get_risk_level(probability, threshold)
-
-    return probability, risk_level
-
-
-# get shap factors for the input customer
-def get_shap_factors(
-        processed_input: np.ndarray,
-        shap_explainer,
-        feature_names: list,
-        top_n: int = 3
-) -> list:
-    shap_values = shap_explainer.shap_values(processed_input)
-
-    if isinstance(shap_values, list):
-        sv = shap_values[1][0]
-    else:
-        sv = shap_values[0]
-
-    top_indices = np.argsort(np.abs(sv))[::-1][:top_n]
-
-    factors = []
-    for idx in top_indices:
-        impact = float(sv[idx])
-        factors.append({
-            "feature": feature_names[idx],
-            "impact": f"{impact:+.4f}",
-            "direction": "increases churn risk" if impact > 0 else "decreases churn risk"
-        })
-    return factors
+def extract_top_factors(sv_row: np.ndarray, feature_names: list, top_n: int=3) -> list:
+    top_indices = np.argsort(np.abs(sv_row))[::-1][:top_n]
+    return[{
+        "feature_names": feature_names[idx],
+        "impact": f"{float(sv_row[idx]):+.4f}",
+        "direction": "increases churn risk" if sv_row[idx] > 0 else "decreases churn risk",
+    }
+    for idx in top_indices
+    ]
 
 
 # Business Impact
@@ -118,36 +91,45 @@ def get_recommended_action(risk_level: str) -> str:
     return actions[risk_level]
 
 
-def run_prediction(customer_dict: dict) -> dict:
-    # step 1
-    preprocessor, model, shap_explainer, metadata, = load_artifacts()
+def run_batch_prediction(customer_dict: list[dict]) -> list[dict]:
+    """Vectorized preprocessing, XGBoost inference, and SHAP for 1 or N customers."""
+    if not customer_dict:
+        return []
 
+    preprocessor, model, shap_explainer, metadata = load_artifacts()
     threshold = metadata.get("optimal_threshold", metadata.get("threshold", 0.5))
-    feature_names = metadata.get("feature_names", [])
-    # backup
-    if not feature_names:
-        feature_names = pd.read_csv(DATA_DIR / "feature_names.csv").iloc[:, 0].tolist()
+    feature_names = metadata["feature_names"]
 
-    # step 2
-    processed = preprocess_input(customer_dict, preprocessor)
+    # 1. Single vectorized Dataframe -> ColumnTransformer pass
+    df = prepare_dataframe(pd.DataFrame(customer_dict))
+    processed = preprocessor.transform(df)
 
-    # step 3
-    probability, risk_level = predict_churn(processed, model, threshold)
+    # 2. Single vectorized predict_proba & TreeExplainer pass
+    probs = model.predict_proba(processed)[:, 1]
+    shap_values = shap_explainer.shap_values(processed)
+    sv_matrix = shap_values[1] if isinstance(shap_values, list) else shap_values
 
-    # step 4
-    top_factors = get_shap_factors(processed, shap_explainer, feature_names)
+    # 3. Format outputs
+    results = []
+    for i, customer in enumerate(customer_dict):
+        prob = float(probs[i])
+        risk_level = get_risk_level(prob, threshold)
+        monthly_charge = customer.get("MonthlyCharges", 0.0)
 
-    # step 5
-    monthly_charge = customer_dict.get("MonthlyCharges", 0.0)
+        results.append({
+            "churn_probability": round(prob, 4),
+            "risk_level": risk_level,
+            "top_factors": extract_top_factors(sv_matrix[i], feature_names),
+            "business_impact": calculate_business_impact(prob, monthly_charge),
+            "recommended_action": get_recommended_action(risk_level),
+            "explanation": None,
+        })
 
-    return {
-        "churn_probability": round(probability, 4),
-        "risk_level": risk_level,
-        "top_factors": top_factors,
-        "business_impact": calculate_business_impact(probability, monthly_charge),
-        "recommended_action": get_recommended_action(risk_level),
-        "explanation": None  # ← LLM API fills this
-    }
+    return results
+
+    
+def run_prediction(customer_dict: dict) -> dict:
+    return run_batch_prediction([customer_dict])[0]
 
 
 if __name__ == "__main__":
@@ -274,7 +256,7 @@ if __name__ == "__main__":
         print(f"  🎯 Action            : {result['recommended_action']}")
         print(f"\n  Top Factors Driving This Prediction:")
         for i, f in enumerate(result["top_factors"], 1):
-            print(f"    {i}. {f['feature']}")
+            print(f"    {i}. {f['feature_names']}")
             print(f"       Impact: {f['impact']}  ({f['direction']})")
 
     print("\n" + "=" * 65)
