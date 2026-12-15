@@ -100,7 +100,7 @@ def get_grok_explanation(prediction: dict, customer: dict) -> str:
 
     try:
         factors_str = "\n".join([
-            f"{f['feature']}: {f['direction']} (SHAP: {f['impact']})"
+            f"{f['feature_names']}: {f['direction']} (SHAP: {f['impact']})"
             for f in prediction['top_factors']
         ])
 
