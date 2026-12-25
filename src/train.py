@@ -12,9 +12,7 @@ This script:
 2. Trains an XGBoost classifier (tuned params by default, or re-search with --tune)
 3. Evaluates with business-framed metrics
 4. Finds the F1-optimal decision threshold (instead of the default 0.5)
-5. Computes percentile-based risk boundaries (medium/high/critical)
-6. Builds a SHAP TreeExplainer for per-customer explanations
-7. Saves models/churn_model.pkl, models/shap_explainer.pkl, models/model_metadata.json
+5. Saves models/churn_model.pkl, models/model_metadata.json
 
 Usage:
     python src/train.py
@@ -29,14 +27,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import joblib
-import shap
 
 from xgboost import XGBClassifier
-from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold
+from sklearn.base import clone
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, StratifiedShuffleSplit, cross_val_predict
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
     roc_auc_score, average_precision_score, confusion_matrix,
-    precision_recall_curve
+    precision_recall_curve, brier_score_loss
 )
 
 # Paths
@@ -53,6 +51,11 @@ DEFAULT_XGB_PARAMS = {
     "colsample_bytree": 0.8,
     "min_child_weight": 3, }
 
+CV_STRATEGY = StratifiedKFold(
+    n_splits=5,
+    shuffle=True,
+    random_state=42
+)
 
 def load_preprocessed_data() -> tuple:
     """Load the arrays produced by preprocess.py's run_preprocessing()."""
@@ -62,8 +65,12 @@ def load_preprocessed_data() -> tuple:
     y_test = np.load(DATA_DIR / "y_test.npy")
     feature_names = pd.read_csv(DATA_DIR / "feature_names.csv")["features"].tolist()
 
+    assert X_train.shape[1] == X_test.shape[1] == len(feature_names), (
+        f"Feature mismatch: X_train={X_train.shape[1]}, "
+        f"X_test={X_test.shape[1]}, feature_names={len(feature_names)}"
+    )
+
     print(f"X_train: {X_train.shape} | X_test: {X_test.shape}")
-    print(f"y_train churn rate (SMOTE-balanced): {y_train.mean():.1%}")
     print(f"y_test  churn rate (real-world):      {y_test.mean():.1%}")
     return X_train, X_test, y_train, y_test, feature_names
 
@@ -80,10 +87,9 @@ def search_best_params(X_train: np.ndarray, y_train: np.ndarray) -> dict:
     }
 
     base_model = XGBClassifier(eval_metric='auc', random_state=42, n_jobs=-1)
-    cv = StratifiedKFold(n_splits=5, shuffle=True)
     search = RandomizedSearchCV(
         estimator=base_model, param_distributions=param_dict,
-        n_iter=20, scoring="roc_auc", cv=cv, random_state=42, n_jobs=-1)
+        n_iter=20, scoring="roc_auc", cv=CV_STRATEGY, random_state=42, n_jobs=1)
 
     search.fit(X_train, y_train)
     print(f"Best CV ROC-AUC: {search.best_score_:.4f}")
@@ -101,47 +107,47 @@ def evaluate_model(model, X_test: np.ndarray, y_test: np.ndarray, threshold: flo
     y_prob = model.predict_proba(X_test)[:, 1]
     y_pred = (y_prob >= threshold).astype(int)
 
+    tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
     metrics = {
-        "threshold": threshold,
-        "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred),
-        "recall": recall_score(y_test, y_pred),
-        "f1": f1_score(y_test, y_pred),
-        "roc_auc": roc_auc_score(y_test, y_prob),
-        "pr_auc": average_precision_score(y_test, y_prob),
+        "threshold": float(threshold),
+        "accuracy": float(accuracy_score(y_test, y_pred)),
+        "precision": float(precision_score(y_test, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_test, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_test, y_pred, zero_division=0)),
+        "roc_auc": float(roc_auc_score(y_test, y_prob)),
+        "pr_auc": float(average_precision_score(y_test, y_prob)),
+        "brier_score": float(brier_score_loss(y_test, y_prob)),
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
     }
 
-    tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
-    metrics.update({"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)})
-
-    print(f"\n  @ threshold={threshold:.2f}  "
-          f"Recall={metrics['recall']:.1%}  Precision={metrics['precision']:.1%}  "
-          f"F1={metrics['f1']:.1%}  ROC-AUC={metrics['roc_auc']:.3f}")
+    print(
+        f"\n  @ threshold={threshold:.3f}  "
+        f"Recall={metrics['recall']:.1%}  Precision={metrics['precision']:.1%}  "
+        f"F1={metrics['f1']:.1%}  ROC-AUC={metrics['roc_auc']:.4f}  "
+        f"PR-AUC={metrics['pr_auc']:.4f}  Brier={metrics['brier_score']:.4f}"
+    )
     print(f"  Caught {tp} churners | Missed {fn} churners | {fp} false alarms")
-
     return metrics
 
 
-def find_optimal_threshold(model, X_test: np.ndarray, y_test: np.ndarray) -> float:
-    """F1-maximizing threshold, instead of the default 0.5 cutoff."""
-    y_prob = model.predict_proba(X_test)[:, 1]
-    precisions, recalls, thresholds = precision_recall_curve(y_test, y_prob)
+def find_optimal_threshold(model, X_tr, y_tr, cv, beta=1.0) -> float:
+    """Find best F-beta threshold strictly on X_train Out-of-Fold probabilities."""
+    oof_probs = cross_val_predict(
+        clone(model), X_tr, y_tr, cv=cv, method="predict_proba", n_jobs=1
+    )[:, 1]
+    p, r, thresholds = precision_recall_curve(y_tr, oof_probs)
+    p, r = p[:-1], r[:-1]
+    denom = (beta**2 * p) + r
+    f_beta = np.where(denom > 0, (1 + beta**2) * (p * r) / denom, 0.0)
+    return float(thresholds[np.argmax(f_beta)])
 
-    f1_scores = 2 * (precisions[:-1] * recalls[:-1]) / (precisions[:-1] + recalls[:-1] + 1e-9)
-    best_idx = np.argmax(f1_scores)
-    best_threshold = float(thresholds[best_idx])
 
-    print(f"\nOptimal (F1-maximizing) threshold: {best_threshold:.4f}  (vs default 0.50)")
-    return best_threshold
-
-
-def save_artifacts(model, explainer, feature_names: list,
+def save_artifacts(model, feature_names: list,
                    eval_metrics: dict, threshold: float,
                    params_used: dict) -> None:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
     joblib.dump(model, MODEL_DIR / "churn_model.pkl")
-    joblib.dump(explainer, MODEL_DIR / "shap_explainer.pkl")
 
     metadata = {
         "model_type": "XGBClassifier",
@@ -149,12 +155,17 @@ def save_artifacts(model, explainer, feature_names: list,
         "feature_names": feature_names,
         "training_date": pd.Timestamp.now().isoformat(),
         "hyperparameters": params_used,
-        "best_threshold": threshold,
-        "threshold": threshold,  # kept for predict.py's fallback lookup
-        "roc_auc_test": eval_metrics["roc_auc"],
-        "recall_test": eval_metrics["recall"],
-        "precision_test": eval_metrics["precision"],
-        "f1_test": eval_metrics["f1"],
+        "threshold": round(float(threshold), 4),
+        "risk_tiers": {
+            "low_max": 0.25,
+            "medium_max": 0.45,
+        },
+        "roc_auc_test": round(eval_metrics["roc_auc"], 4),
+        "pr_auc_test": round(eval_metrics["pr_auc"], 4),
+        "brier_score_test": round(eval_metrics["brier_score"], 4),
+        "recall_test": round(eval_metrics["recall"], 4),
+        "precision_test": round(eval_metrics["precision"], 4),
+        "f1_test": round(eval_metrics["f1"], 4),
     }
 
     with open(MODEL_DIR / "model_metadata.json", "w") as f:
@@ -162,7 +173,6 @@ def save_artifacts(model, explainer, feature_names: list,
 
     print("\n✅ Saved:")
     print("  models/churn_model.pkl")
-    print("  models/shap_explainer.pkl")
     print("  models/model_metadata.json")
 
 
@@ -176,14 +186,11 @@ def main(tune: bool = False) -> None:
     print("\n=== Evaluation @ default threshold (0.50) ===")
     evaluate_model(model, X_test, y_test, threshold=0.50)
 
-    best_threshold = find_optimal_threshold(model, X_test, y_test)
-    print("\n=== Evaluation @ optimal threshold ===")
+    best_threshold = find_optimal_threshold(model, X_train, y_train, CV_STRATEGY)
+    print(f"\n=== Evaluation @ optimal threshold {best_threshold:.3f}===")
     final_metrics = evaluate_model(model, X_test, y_test, threshold=best_threshold)
 
-    print("\nBuilding SHAP TreeExplainer...")
-    explainer = shap.TreeExplainer(model)
-
-    save_artifacts(model, explainer, feature_names, final_metrics,
+    save_artifacts(model, feature_names, final_metrics,
                    best_threshold, params)
 
 
