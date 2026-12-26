@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 from dotenv import load_dotenv
+from pydantic import ValidationError
 
 # Make src/ importable when running from project root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,8 +35,8 @@ groq_client = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-        Code before `yield` runs at startup.
-        Code after `yield` runs at shutdown.
+        Code before 'yield' runs at startup.
+        Code after 'yield' runs at shutdown.
     """
     global groq_client
     
@@ -71,7 +72,7 @@ app = FastAPI(
     - What-If simulator for retention strategy testing
     - Batch endpoint for CRM integration
     """,
-    version="1.0.1",
+    version="1.0.2",
     lifespan=lifespan,
 )
 
@@ -86,7 +87,7 @@ app.add_middleware(
 )
 
 
-def get_grok_explanation(prediction: dict, customer: dict) -> str:
+def get_groq_explanation(prediction: dict, customer: dict) -> str:
     """
     Sends the ML prediction + customer profile to Grok.
     Returns a 2-3 sentence plain-English explanation.
@@ -114,11 +115,11 @@ def get_grok_explanation(prediction: dict, customer: dict) -> str:
         {factors_str}
         
         Customer snapshot:
-        - Tenure: {customer.get('tenure')} months with the service
-        - Contract type: {customer.get('Contract')}
-        - Monthly charges: ₹{customer.get('MonthlyCharges')}
-        - Internet service: {customer.get('InternetService')}
-        - Online Security add-on: {customer.get('OnlineSecurity')}
+        - CurrentEquipmentDays: {customer.get('CurrentEquipmentDays')} Age (in days) of the customer's current phone/equipment.
+        - MonthlyMinutes: {customer.get('MonthlyMinutes')} Mean monthly minutes of use (MOU) across calls.
+        - MonthsInService: {customer.get('MonthsInService')} Total tenure—how many months the customer has been with the carrier.
+        - PercChangeMinutes: {customer.get('PercChangeMinutes')} Change in monthly minutes relative to the previous 3-month average (negative = usage dropping).
+        - CreditRating: {customer.get('CreditRating')} Carrier credit tier, ordered from 1-Highest through 7-VeryLow
         
         Write 2-3 sentences explaining WHY this customer is at {prediction['risk_level']} risk of churning.
         Rules:
@@ -173,8 +174,8 @@ async def health():
     """
     return {
         "status": "healthy",
-        "grok_enabled": groq_client is not None,
-        "version": "1.0.0",
+        "groq_enabled": groq_client is not None,
+        "version": "1.0.2",
     }
 
 
@@ -194,7 +195,7 @@ async def predict_single(customer: CustomerInput, explain: bool = True):
         result = run_prediction(customer_dict)
         # result['churn_probability'] = "{.1%}".format(result['churn_probability'])
         result['explanation'] = (
-            get_grok_explanation(result, customer_dict)
+            get_groq_explanation(result, customer_dict)
             if explain
             else _fallback_explanation(result)
         )
@@ -208,59 +209,76 @@ async def predict_single(customer: CustomerInput, explain: bool = True):
 
 # what-if endpoint
 @app.post("/predict/whatif", response_model=WhatIfResponse, tags=["Prediction"])
-async def predict_whatif(request: WhatIfInput):
+def predict_whatif(request: WhatIfInput, explain: bool = True):
     """
     What-If Simulator: quantify the ROI(return of investment) of a retention intervention.
 
     Scenario example:
-    'If I upgrade this customer from Month-to-month to a Two-year contract
-     AND add Online Security, how much does churn risk drop?
-     What is the annual revenue I'm protecting?'
+    'If we offer a handset upgrade (resetting CurrentEquipmentDays to 0)
+    and resolve usage decline (PercChangeMinutes back to 0), how much does
+    churn risk drop and what annual revenue do we protect?'
     A CRM can call this before every retention agent call.
     :param request:og customer dict + proposed changes
     :return:post changes probability
     """
+    allowed_fields = set(CustomerInput.model_fields) - {"customer_id"}
+    invalid_keys = set(request.proposed_change) - allowed_fields
+    if invalid_keys:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknow proposed_change fields: {sorted(invalid_keys)}",
+        )
+    current_dict = request.customer.model_dump()
+    proposed_raw = {**current_dict, **request.proposed_change}
     try:
-        # current state
-        current_dict = request.customer.model_dump()
-        current_result = run_prediction(current_dict)
-        current_result['explanation'] = get_grok_explanation(current_result, current_dict)
+        proposed_dict = CustomerInput(**proposed_raw).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors())
 
-        # proposed state
-        proposed_dict = current_dict.copy()
-        proposed_dict.update(request.proposed_change)
-        proposed_result = run_prediction(proposed_dict)
-        proposed_result['explanation'] = get_grok_explanation(proposed_result, proposed_dict)
+    try:
+        current_result, proposed_result = run_batch_prediction(
+            [current_dict, proposed_dict]
+        )
+        current_result["explanation"] = (
+            get_groq_explanation(current_result, current_dict)
+            if explain
+            else _fallback_explanation(current_result)
+        )
+        proposed_result["explanation"] = (
+            get_groq_explanation(proposed_result, proposed_dict)
+            if explain
+            else _fallback_explanation(proposed_result)
+        )
 
         # Business value calculation
         prob_before = current_result['churn_probability']
         prob_after = proposed_result['churn_probability']
         risk_reduction_pct = (prob_before - prob_after) * 100
 
-        monthly_charges = current_dict.get('MonthlyCharges', 0)
+        raw_rev = max(float(current_dict.get("MonthlyRevenue") or 0.0), 0.0)
         retained_prob = max(prob_before - prob_after, 0)
-        annual_value = retained_prob * monthly_charges * 12
+        annual_value = retained_prob * raw_rev * 12
 
         if risk_reduction_pct > 0:
             intervention_value = (
                 f"Churn risk drops by {risk_reduction_pct:.1f} percentage points. "
-                f"Expected annual revenue protected: ₹{annual_value:,.0f} "
-                f"(Δ{retained_prob:.1%} × ₹{monthly_charges}/month × 12 months)."
+                f"Expected annual revenue protected: ${annual_value:,.0f} "
+                f"(Δ{retained_prob:.1%} × ${raw_rev}/month × 12 months)."
             )
             recommendation = (
                 f"✅ Recommend this intervention. "
                 f"At scale across 100 similar customers: "
-                f"₹{annual_value * 100:,.0f}/year in revenue protected."
+                f"${annual_value * 100:,.0f}/year in revenue protected."
             )
+        elif risk_reduction_pct == 0:
+            intervention_value = "No change in predicted churn risk (0.0pp)."
+            recommendation = "➖ Neutral intervention. Try a different change."
         else:
             intervention_value = (
                 f"This change increases churn risk by {abs(risk_reduction_pct):.1f}pp. "
                 "Not recommended."
             )
-            recommendation = (
-                "❌ This intervention worsens churn risk. "
-                "Try a different change."
-            )
+            recommendation = "❌ This intervention worsens churn risk. Try a different change."
         return WhatIfResponse(
             current=PredictionResponse(**current_result),
             proposed=PredictionResponse(**proposed_result),
@@ -269,6 +287,8 @@ async def predict_whatif(request: WhatIfInput):
             recommendation=recommendation,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"What-If error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -288,16 +308,13 @@ async def predict_batch(batch: BatchInput):
             # Only call Groq if client explicitly requested explanations
             # Default: skip Groq → 100x faster batch processing
             if batch.include_explanations:
-                explanation = get_grok_explanation(result, customer_dict)
+                explanation = get_groq_explanation(result, customer_dict)
             else:
                 explanation = _fallback_explanation(result)
 
             result['explanation'] = explanation
 
         # executive summary
-        critical_risk = [
-            (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'CRITICAL'
-        ]
         high_risk = [
             (p, c) for p, c in zip(predictions, batch.customers) if p['risk_level'] == 'HIGH'
         ]
@@ -310,10 +327,7 @@ async def predict_batch(batch: BatchInput):
         # Revenue at risk = sum(MonthlyCharges × 12) for HIGH risk customers only
         # Logic: if they churn, we lose their annual spend
         # Using input charges (not from prediction result — more reliable)
-        total_revenue_at_risk = (
-            sum(c.MonthlyCharges * 12 for _, c in critical_risk)
-            + sum(c.MonthlyCharges * 12 for _, c in high_risk)
-        )
+        total_revenue_at_risk = sum(c.MonthlyRevenue * 12 for _, c in high_risk)
 
         # Top churn drivers: collect top-2 SHAP features per customer, find most common
         all_drivers = []
@@ -323,7 +337,6 @@ async def predict_batch(batch: BatchInput):
 
         summary = BatchSummary(
             total_customers=len(predictions),
-            critical_risk_count=len(critical_risk),
             high_risk_count=len(high_risk),
             medium_risk_count=len(medium_risk),
             low_risk_count=len(low_risk),
@@ -346,14 +359,34 @@ async def predict_batch(batch: BatchInput):
 
 if __name__ == "__main__":
     customer_dict = {
-        "gender": "Male", "SeniorCitizen": 0, "Partner": "Yes",
-        "Dependents": "No", "tenure": 3, "PhoneService": "Yes",
-        "MultipleLines": "No", "InternetService": "Fiber optic",
-        "OnlineSecurity": "No", "OnlineBackup": "No",
-        "DeviceProtection": "No", "TechSupport": "No",
-        "StreamingTV": "No", "StreamingMovies": "No",
-        "Contract": "Month-to-month", "PaperlessBilling": "Yes",
-        "PaymentMethod": "Electronic check",
-        "MonthlyCharges": 95.5, "TotalCharges": 286.5
+        "customer_id": 1,
+        "MonthlyRevenue": 42.5,
+        "MonthlyMinutes": 95.0,
+        "TotalRecurringCharge": 30.0,
+        "OverageMinutes": 45.0,
+        "RoamingCalls": 0.0,
+        "PercChangeMinutes": -310.0,
+        "PercChangeRevenues": -22.5,
+        "DroppedCalls": 16.0,
+        "BlockedCalls": 9.0,
+        "CustomerCareCalls": 9.0,
+        "ReceivedCalls": 18.0,
+        "InboundCalls": 8.0,
+        "OutboundCalls": 25.0,
+        "OffPeakCallsInOut": 14.0,
+        "MonthsInService": 24,
+        "UniqueSubs": 2,
+        "ActiveSubs": 1,
+        "Handsets": 1,
+        "CurrentEquipmentDays": 720,
+        "AgeHH1": 28.0,
+        "HandsetPrice": "Unknown",
+        "CreditRating": "5-Low",
+        "RetentionCalls": 2,
+        "ChildrenInHH": "No",
+        "HandsetRefurbished": "Yes",
+        "HandsetWebCapable": "No",
+        "RespondsToMailOffers": "No",
+        "MaritalStatus": "Unknown",
     }
-    print(get_grok_explanation(run_prediction(customer_dict), customer_dict))
+    print(get_groq_explanation(run_prediction(customer_dict), customer_dict))
