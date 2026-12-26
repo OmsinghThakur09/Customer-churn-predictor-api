@@ -24,7 +24,7 @@ from pathlib import Path
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder, FunctionTransformer
+from sklearn.preprocessing import StandardScaler
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.impute import SimpleImputer
 
@@ -106,6 +106,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         df["dropped_blocked_rate"] = (
             df["DroppedCalls"] + df["BlockedCalls"]
         ) / (df["OutboundCalls"].clip(lower=0) + df["InboundCalls"].clip(lower=0) + 1)
+
         df["active_sub_ratio"] = df["ActiveSubs"] / (df["UniqueSubs"] + 1)
 
         return df.drop(columns=self.DROP_AFTER_ENGINEERING, errors="ignore")
@@ -131,7 +132,7 @@ def clean_raw_data(df: pd.DataFrame) -> pd.DataFrame:
     #     df['Homeownership'] = df['Homeownership'].map(binary_map2)
 
     if 'CreditRating' in df.columns and df["CreditRating"].dtype == "object":
-        df['CreditRating'] = df['CreditRating'].str.extract(r'^(\d+)').astype('float')
+        df['CreditRating'] = df['CreditRating'].astype(str).str.extract(r'^(\d+)').astype('float')
         
     if 'HandsetPrice' in df.columns:
         df['HandsetPrice'] = pd.to_numeric(df['HandsetPrice'], errors='coerce')
@@ -169,7 +170,7 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 def build_preprocessor() -> Pipeline:
     """
     Top-level Pipeline:
-    1. FeatureEngineer runs on the raw DataFrame (learns ServiceArea prefix freq on train only).
+    1. FeatureEngineer runs on the raw DataFrame.
     2. ColumnTransformer imputes, scales, encodes, and drops raw ServiceArea (remainder='drop').
     """
     con_numeric_transformer = Pipeline(steps=[
@@ -219,7 +220,7 @@ def save_preprocessor(preprocessor: Pipeline, path: str) -> None:
     print(f"Preprocessor saved → {path}")
 
 
-def load_preprocessor(path: str) -> ColumnTransformer:
+def load_preprocessor(path: str) -> Pipeline:
     """Load a fitted preprocessor from disk."""
     return joblib.load(path)
 
@@ -287,10 +288,12 @@ def run_preprocessing(input_path: Path = RAW_DATA_PATH,
 
 
 if __name__ == "__main__":
+    from src.preprocess import run_preprocessing as _run_preprocessing
+
     parser = argparse.ArgumentParser(description="Run the full churn-data preprocessing pipeline.")
     parser.add_argument("--input", type=str, default=str(RAW_DATA_PATH),
                         help="Path to raw CSV (default: data/raw/telco-churn.csv)")
     parser.add_argument("--test_size", type=float, default=0.2)
     args = parser.parse_args()
 
-    run_preprocessing(input_path=Path(args.input), test_size=args.test_size)
+    _run_preprocessing(input_path=Path(args.input), test_size=args.test_size)
