@@ -3,10 +3,12 @@
 import json
 from functools import lru_cache
 from pathlib import Path
+
 import joblib
 import numpy as np
 import pandas as pd
-import joblib
+import shap
+
 from src.preprocess import load_preprocessor, prepare_dataframe
 
 # paths
@@ -21,10 +23,10 @@ DATA_DIR = BASE_DIR / "data" / "processed"
 # loading models and metadata
 @lru_cache(maxsize=1)
 def load_artifacts() -> tuple:
-    """Load artifacts once and cache in memory across all API requests."""
+    """Load preprocessor, model, SHAP explainer, and metadata once in memory."""
     preprocessor = load_preprocessor(str(MODELS_DIR / "preprocessor.pkl"))
     model = joblib.load(MODELS_DIR / "churn_model.pkl")
-    shap_explainer = joblib.load(MODELS_DIR / "shap_explainer.pkl")
+    shap_explainer = shap.TreeExplainer(model)
 
     with open(MODELS_DIR / "model_metadata.json", "r") as f:
         metadata = json.load(f)
@@ -43,50 +45,44 @@ def load_artifacts() -> tuple:
 
 
 # get risk according to probability
-def get_risk_level(probability: float, threshold: float) -> str:
-    """
-    calculating boundaries for risk level decision based on best threshold we are getting from
-    ROC curve.
-    :param probability:
-    :param threshold:
-    :return:
-    """
-    if probability >= 0.80:
-        return "CRITICAL"
-    elif probability >= 0.60:
+def get_risk_level(probability: float, risk_tiers: dict, threshold: float) -> str:
+    low_max = risk_tiers.get("low_max", threshold)
+    medium_max = risk_tiers.get("medium_max", 0.45)
+
+    if probability >= medium_max:
         return "HIGH"
-    elif probability >= threshold:
+    if probability >= low_max:
         return "MEDIUM"
     return "LOW"
 
 
-def extract_top_factors(sv_row: np.ndarray, feature_names: list, top_n: int=3) -> list:
+def extract_top_factors(sv_row: np.ndarray, feature_names: list, top_n: int = 3) -> list:
     top_indices = np.argsort(np.abs(sv_row))[::-1][:top_n]
-    return[{
-        "feature_names": feature_names[idx],
-        "impact": f"{float(sv_row[idx]):+.4f}",
-        "direction": "increases churn risk" if sv_row[idx] > 0 else "decreases churn risk",
-    }
-    for idx in top_indices
+    return [
+        {
+            "feature_names": feature_names[idx],
+            "impact": f"{float(sv_row[idx]):+.4f}",
+            "direction": "increases churn risk" if sv_row[idx] > 0 else "decreases churn risk",
+        }
+        for idx in top_indices
     ]
 
 
 # Business Impact
-def calculate_business_impact(probability: float, monthly_charges: float) -> str:
-    annual_value = monthly_charges * 12
+def calculate_business_impact(probability: float, monthly_revenue: float) -> str:
+    annual_value = monthly_revenue * 12
     expected_loss = probability * annual_value
     return (
-        f"Expected revenue at risk: ₹{expected_loss:,.0f}/year "
-        f"(₹{monthly_charges:.0f}/month × 12 × {probability:.0%} churn probability)"
+        f"Expected revenue at risk: ${expected_loss:,.0f}/year "
+        f"(${monthly_revenue:.0f}/month × 12 × {probability:.0%} churn probability)"
     )
 
 
 def get_recommended_action(risk_level: str) -> str:
     actions = {
-        "CRITICAL": "Immediate retention call — offer contract upgrade + 20% discount",
-        "HIGH": "Flag for retention team — personalised offer within 48 hours",
-        "MEDIUM": "Add to watch list — trigger check-in email campaign",
-        "LOW": "No action needed — customer relationship is healthy"
+        "HIGH": "Immediate retention outreach — offer handset upgrade or loyalty credit within 48 hours",
+        "MEDIUM": "Add to watch list — trigger proactive usage check-in and plan-fit review",
+        "LOW": "No action needed — customer relationship is healthy",
     }
     return actions[risk_level]
 
@@ -96,8 +92,9 @@ def run_batch_prediction(customer_dict: list[dict]) -> list[dict]:
     if not customer_dict:
         return []
 
-    preprocessor, model, shap_explainer, metadata = load_artifacts()
-    threshold = metadata.get("optimal_threshold", metadata.get("threshold", 0.5))
+    preprocessor, model, shap_explainer,  metadata = load_artifacts()
+    threshold = metadata.get("threshold", 0.5)
+    risk_tiers = metadata.get("risk_tiers", {"low_max": threshold, "medium_max": 0.45})
     feature_names = metadata["feature_names"]
 
     # 1. Single vectorized Dataframe -> ColumnTransformer pass
@@ -113,14 +110,18 @@ def run_batch_prediction(customer_dict: list[dict]) -> list[dict]:
     results = []
     for i, customer in enumerate(customer_dict):
         prob = float(probs[i])
-        risk_level = get_risk_level(prob, threshold)
-        monthly_charge = customer.get("MonthlyCharges", 0.0)
-
+        risk_level = get_risk_level(prob, risk_tiers, threshold)
+        
+        raw_rev = customer.get("MonthlyRevenue")
+        if raw_rev is None or pd.isna(raw_rev):
+            raw_rev = customer.get("TotalRecurringCharge")
+        monthly_revenue = 0.0 if (raw_rev is None or pd.isna(raw_rev)) else float(raw_rev)    
+        
         results.append({
             "churn_probability": round(prob, 4),
             "risk_level": risk_level,
             "top_factors": extract_top_factors(sv_matrix[i], feature_names),
-            "business_impact": calculate_business_impact(prob, monthly_charge),
+            "business_impact": calculate_business_impact(prob, monthly_revenue),
             "recommended_action": get_recommended_action(risk_level),
             "explanation": None,
         })
@@ -136,102 +137,205 @@ if __name__ == "__main__":
 
     TEST_CUSTOMERS = [
         {
-            "label": "Customer A — Expected: CRITICAL",
-            "data": {"customer_id": 1,
-                     "gender": "Male", "SeniorCitizen": 0, "Partner": "No",
-                     "Dependents": "No", "tenure": 1, "PhoneService": "Yes",
-                     "MultipleLines": "No", "InternetService": "Fiber optic",
-                     "OnlineSecurity": "No", "OnlineBackup": "No",
-                     "DeviceProtection": "No", "TechSupport": "No",
-                     "StreamingTV": "No", "StreamingMovies": "No",
-                     "Contract": "Month-to-month", "PaperlessBilling": "Yes",
-                     "PaymentMethod": "Electronic check",
-                     "MonthlyCharges": 95.0, "TotalCharges": 95.0
-                     }
-        },
-        {
-            "label": "Customer B — Expected: HIGH",
+            "label": "Customer A — Expected: HIGH (retention escalation + aging device)",
             "data": {
-                "gender": "Female", "SeniorCitizen": 1, "Partner": "No",
-                "Dependents": "No", "tenure": 5, "PhoneService": "Yes",
-                "MultipleLines": "Yes", "InternetService": "Fiber optic",
-                "OnlineSecurity": "No", "OnlineBackup": "No",
-                "DeviceProtection": "No", "TechSupport": "No",
-                "StreamingTV": "Yes", "StreamingMovies": "Yes",
-                "Contract": "Month-to-month", "PaperlessBilling": "Yes",
-                "PaymentMethod": "Electronic check",
-                "MonthlyCharges": 85.0, "TotalCharges": 425.0
-            }
+                "customer_id": 1,
+                "MonthlyRevenue": 42.5,
+                "MonthlyMinutes": 95.0,
+                "TotalRecurringCharge": 30.0,
+                "OverageMinutes": 45.0,
+                "RoamingCalls": 0.0,
+                "PercChangeMinutes": -310.0,
+                "PercChangeRevenues": -22.5,
+                "DroppedCalls": 16.0,
+                "BlockedCalls": 9.0,
+                "CustomerCareCalls": 9.0,
+                "ReceivedCalls": 18.0,
+                "InboundCalls": 8.0,
+                "OutboundCalls": 25.0,
+                "OffPeakCallsInOut": 14.0,
+                "MonthsInService": 24,
+                "UniqueSubs": 2,
+                "ActiveSubs": 1,
+                "Handsets": 1,
+                "CurrentEquipmentDays": 720,
+                "AgeHH1": 28.0,
+                "HandsetPrice": "Unknown",
+                "CreditRating": "5-Low",
+                "RetentionCalls": 2,
+                "ChildrenInHH": "No",
+                "HandsetRefurbished": "Yes",
+                "HandsetWebCapable": "No",
+                "RespondsToMailOffers": "No",
+                "MaritalStatus": "Unknown",
+            },
         },
         {
-            "label": "Customer C — Expected: MEDIUM",
+            "label": "Customer B — Expected: HIGH (bill shock + heavy call drops)",
             "data": {
-                "gender": "Male", "SeniorCitizen": 0, "Partner": "Yes",
-                "Dependents": "No", "tenure": 18, "PhoneService": "Yes",
-                "MultipleLines": "No", "InternetService": "Fiber optic",
-                "OnlineSecurity": "Yes", "OnlineBackup": "No",
-                "DeviceProtection": "No", "TechSupport": "No",
-                "StreamingTV": "Yes", "StreamingMovies": "No",
-                "Contract": "One year", "PaperlessBilling": "Yes",
-                "PaymentMethod": "Credit card (automatic)",
-                "MonthlyCharges": 65.0, "TotalCharges": 1170.0
-            }
+                "MonthlyRevenue": 112.0,
+                "MonthlyMinutes": 240.0,
+                "TotalRecurringCharge": 45.0,
+                "OverageMinutes": 135.0,
+                "RoamingCalls": 4.5,
+                "PercChangeMinutes": -190.0,
+                "PercChangeRevenues": 38.0,
+                "DroppedCalls": 14.0,
+                "BlockedCalls": 8.0,
+                "CustomerCareCalls": 7.0,
+                "ReceivedCalls": 40.0,
+                "InboundCalls": 12.0,
+                "OutboundCalls": 48.0,
+                "OffPeakCallsInOut": 30.0,
+                "MonthsInService": 18,
+                "UniqueSubs": 1,
+                "ActiveSubs": 1,
+                "Handsets": 1,
+                "CurrentEquipmentDays": 530,
+                "AgeHH1": 34.0,
+                "HandsetPrice": 30,
+                "CreditRating": "4-Medium",
+                "RetentionCalls": 1,
+                "ChildrenInHH": "No",
+                "HandsetRefurbished": "Yes",
+                "HandsetWebCapable": "Yes",
+                "RespondsToMailOffers": "No",
+                "MaritalStatus": "No",
+            },
         },
         {
-            "label": "Customer D — Expected: LOW",
-            "data": {"customer_id": "AD45-1",
-                     "gender": "Female", "SeniorCitizen": 0, "Partner": "Yes",
-                     "Dependents": "Yes", "tenure": 60, "PhoneService": "Yes",
-                     "MultipleLines": "Yes", "InternetService": "DSL",
-                     "OnlineSecurity": "Yes", "OnlineBackup": "Yes",
-                     "DeviceProtection": "Yes", "TechSupport": "Yes",
-                     "StreamingTV": "No", "StreamingMovies": "No",
-                     "Contract": "Two year", "PaperlessBilling": "No",
-                     "PaymentMethod": "Bank transfer (automatic)",
-                     "MonthlyCharges": 45.0, "TotalCharges": 2700.0
-                     }
-        },
-        {
-            "label": "Customer E — Expected: LOW (loyal long-term)",
+            "label": "Customer C — Expected: MEDIUM (aging handset + mild usage dip)",
             "data": {
-                "gender": "Male", "SeniorCitizen": 0, "Partner": "Yes",
-                "Dependents": "Yes", "tenure": 72, "PhoneService": "Yes",
-                "MultipleLines": "No", "InternetService": "No",
-                "OnlineSecurity": "No internet service",
-                "OnlineBackup": "No internet service",
-                "DeviceProtection": "No internet service",
-                "TechSupport": "No internet service",
-                "StreamingTV": "No internet service",
-                "StreamingMovies": "No internet service",
-                "Contract": "Two year", "PaperlessBilling": "No",
-                "PaymentMethod": "Bank transfer (automatic)",
-                "MonthlyCharges": 22.0, "TotalCharges": 1584.0
-            }
+                "MonthlyRevenue": 58.0,
+                "MonthlyMinutes": 380.0,
+                "TotalRecurringCharge": 50.0,
+                "OverageMinutes": 25.0,
+                "RoamingCalls": 0.5,
+                "PercChangeMinutes": -55.0,
+                "PercChangeRevenues": -4.0,
+                "DroppedCalls": 5.0,
+                "BlockedCalls": 2.0,
+                "CustomerCareCalls": 2.0,
+                "ReceivedCalls": 85.0,
+                "InboundCalls": 24.0,
+                "OutboundCalls": 65.0,
+                "OffPeakCallsInOut": 52.0,
+                "MonthsInService": 19,
+                "UniqueSubs": 1,
+                "ActiveSubs": 1,
+                "Handsets": 2,
+                "CurrentEquipmentDays": 440,
+                "AgeHH1": 39.0,
+                "HandsetPrice": 80,
+                "CreditRating": "3-Good",
+                "RetentionCalls": 0,
+                "ChildrenInHH": "No",
+                "HandsetRefurbished": "No",
+                "HandsetWebCapable": "Yes",
+                "RespondsToMailOffers": "No",
+                "MaritalStatus": "No",
+            },
         },
         {
-            "label": "Customer F  — Expected: ~50% borderline",
+            "label": "Customer D — Expected: LOW (recently upgraded + stable family plan)",
             "data": {
-                "gender": "Male",
-                "SeniorCitizen": 0,
-                "Partner": "No",
-                "Dependents": "No",
-                "tenure": 16,
-                "PhoneService": "Yes",
-                "MultipleLines": "No",
-                "InternetService": "Fiber optic",
-                "OnlineSecurity": "No",
-                "OnlineBackup": "No",
-                "DeviceProtection": "No",
-                "TechSupport": "No",
-                "StreamingTV": "No",
-                "StreamingMovies": "No",
-                "Contract": "Month-to-month",
-                "PaperlessBilling": "Yes",
-                "PaymentMethod": "Mailed check",
-                "MonthlyCharges": 55.0,
-                "TotalCharges": 880.0
-            }
-        }
+                "customer_id": "AD45-1",
+                "MonthlyRevenue": 62.0,
+                "MonthlyMinutes": 920.0,
+                "TotalRecurringCharge": 60.0,
+                "OverageMinutes": 0.0,
+                "RoamingCalls": 0.0,
+                "PercChangeMinutes": 45.0,
+                "PercChangeRevenues": 2.0,
+                "DroppedCalls": 2.0,
+                "BlockedCalls": 0.0,
+                "CustomerCareCalls": 0.0,
+                "ReceivedCalls": 210.0,
+                "InboundCalls": 65.0,
+                "OutboundCalls": 140.0,
+                "OffPeakCallsInOut": 120.0,
+                "MonthsInService": 36,
+                "UniqueSubs": 2,
+                "ActiveSubs": 2,
+                "Handsets": 3,
+                "CurrentEquipmentDays": 85,
+                "AgeHH1": 46.0,
+                "HandsetPrice": 150,
+                "CreditRating": "1-Highest",
+                "RetentionCalls": 0,
+                "ChildrenInHH": "Yes",
+                "HandsetRefurbished": "No",
+                "HandsetWebCapable": "Yes",
+                "RespondsToMailOffers": "Yes",
+                "MaritalStatus": "Yes",
+            },
+        },
+        {
+            "label": "Customer E — Expected: LOW (loyal long-term + fresh handset)",
+            "data": {
+                "MonthlyRevenue": 74.0,
+                "MonthlyMinutes": 1280.0,
+                "TotalRecurringCharge": 70.0,
+                "OverageMinutes": 0.0,
+                "RoamingCalls": 0.0,
+                "PercChangeMinutes": 90.0,
+                "PercChangeRevenues": 5.0,
+                "DroppedCalls": 1.0,
+                "BlockedCalls": 0.0,
+                "CustomerCareCalls": 0.0,
+                "ReceivedCalls": 310.0,
+                "InboundCalls": 95.0,
+                "OutboundCalls": 190.0,
+                "OffPeakCallsInOut": 175.0,
+                "MonthsInService": 48,
+                "UniqueSubs": 2,
+                "ActiveSubs": 2,
+                "Handsets": 4,
+                "CurrentEquipmentDays": 55,
+                "AgeHH1": 52.0,
+                "HandsetPrice": 200,
+                "CreditRating": "1-Highest",
+                "RetentionCalls": 0,
+                "ChildrenInHH": "Yes",
+                "HandsetRefurbished": "No",
+                "HandsetWebCapable": "Yes",
+                "RespondsToMailOffers": "Yes",
+                "MaritalStatus": "Yes",
+            },
+        },
+        {
+            "label": "Customer F — Expected: Borderline (~25% threshold + missing-value handling)",
+            "data": {
+                "MonthlyRevenue": 52.0,
+                "MonthlyMinutes": 340.0,
+                "TotalRecurringCharge": 45.0,
+                "OverageMinutes": 15.0,
+                "RoamingCalls": 0.0,
+                "PercChangeMinutes": -20.0,
+                "PercChangeRevenues": -1.5,
+                "DroppedCalls": 4.0,
+                "BlockedCalls": 1.0,
+                "CustomerCareCalls": 1.0,
+                "ReceivedCalls": 70.0,
+                "InboundCalls": 20.0,
+                "OutboundCalls": 55.0,
+                "OffPeakCallsInOut": 45.0,
+                "MonthsInService": 15,
+                "UniqueSubs": 1,
+                "ActiveSubs": 1,
+                "Handsets": 1,
+                "CurrentEquipmentDays": 310,
+                "AgeHH1": 0.0,
+                "HandsetPrice": "Unknown",
+                "CreditRating": "2-High",
+                "RetentionCalls": 0,
+                "ChildrenInHH": "No",
+                "HandsetRefurbished": "No",
+                "HandsetWebCapable": "Yes",
+                "RespondsToMailOffers": "No",
+                "MaritalStatus": "Unknown",
+            },
+        },
     ]
 
     print("\n" + "=" * 65)
@@ -246,7 +350,7 @@ if __name__ == "__main__":
         result = run_prediction(customer["data"])
 
         risk_icons = {
-            "CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🟢"
+            "HIGH": "🔴", "MEDIUM": "🟡", "LOW": "🟢"
         }
         icon = risk_icons.get(result["risk_level"], "⚪")
 
