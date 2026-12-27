@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from groq import Groq
 from dotenv import load_dotenv
 from pydantic import ValidationError
@@ -75,6 +76,12 @@ app = FastAPI(
     version="1.0.2",
     lifespan=lifespan,
 )
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+def root():
+    return RedirectResponse(url="/docs")
+
 
 """
 CORS (Cross-Origin Resource Sharing) lets a React frontend or any web app on a different domain call your API. 
