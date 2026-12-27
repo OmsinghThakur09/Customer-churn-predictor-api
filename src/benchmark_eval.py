@@ -2,18 +2,39 @@ import time
 import httpx
 import numpy as np
 
-BASE_URL = "http://127.0.0.1:8000"  # or your live Render URL
+BASE_URL = "https://customer-churn-predictor-hju5.onrender.com"  # or your live Render URL
 
 # 1. Replace with a valid sample payload matching your Pydantic schema
 sample_customer = {
-    "gender": "Female", "SeniorCitizen": 0, "Partner": "Yes", "Dependents": "No",
-    "tenure": 12, "PhoneService": "Yes", "MultipleLines": "No",
-    "InternetService": "Fiber optic", "OnlineSecurity": "No", "OnlineBackup": "No",
-    "DeviceProtection": "No", "TechSupport": "No", "StreamingTV": "Yes",
-    "StreamingMovies": "Yes", "Contract": "Month-to-month",
-    "PaperlessBilling": "Yes", "PaymentMethod": "Electronic check",
-    "MonthlyCharges": 89.5, "TotalCharges": 1074.0
-}
+        "MonthlyRevenue": 52.0,
+        "MonthlyMinutes": 340.0,
+        "TotalRecurringCharge": 45.0,
+        "OverageMinutes": 15.0,
+        "RoamingCalls": 0.0,
+        "PercChangeMinutes": -20.0,
+        "PercChangeRevenues": -1.5,
+        "DroppedCalls": 4.0,
+        "BlockedCalls": 1.0,
+        "CustomerCareCalls": 1.0,
+        "ReceivedCalls": 70.0,
+        "InboundCalls": 20.0,
+        "OutboundCalls": 55.0,
+        "OffPeakCallsInOut": 45.0,
+        "MonthsInService": 15,
+        "UniqueSubs": 1,
+        "ActiveSubs": 1,
+        "Handsets": 1,
+        "CurrentEquipmentDays": 310,
+        "AgeHH1": 0.0,
+        "HandsetPrice": "Unknown",
+        "CreditRating": "2-High",
+        "RetentionCalls": 0,
+        "ChildrenInHH": "No",
+        "HandsetRefurbished": "No",
+        "HandsetWebCapable": "Yes",
+        "RespondsToMailOffers": "No",
+        "MaritalStatus": "Unknown",
+    }
 
 # Warm up (especially important on Render)
 with httpx.Client(base_url=BASE_URL, timeout=60) as client:
