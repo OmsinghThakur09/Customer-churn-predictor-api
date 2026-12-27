@@ -2,8 +2,9 @@
 
 **Not a churn-probability toy — a decision-support system for retention teams.**
 
-Predicts which customers are about to cancel, explains *why* in plain English, quantifies the ROI of specific retention offers before anyone picks up the phone, and scores an entire customer base in one API call.
-https://customer-churn-predictor-hju5.onrender.com/docs
+Predicts which telecom customers are about to churn, explains *why* in plain English, quantifies the ROI of specific retention interventions before anyone picks up the phone, and scores up to 100 customers in a single vectorized API call.
+
+Live Swagger Docs: [https://customer-churn-predictor-hju5.onrender.com/docs](https://customer-churn-predictor-hju5.onrender.com/docs)
 
 Built by **Om Sanjaysingh Bais**
 
@@ -11,9 +12,9 @@ Built by **Om Sanjaysingh Bais**
 
 ## The Business Problem
 
-Subscription businesses lose recurring revenue quietly. A customer doesn't announce they're about to leave — they just stop renewing. By the time churn shows up in a monthly report, the revenue is already gone.
+Subscription businesses lose recurring revenue quietly. A customer rarely announces they are about to leave — they gradually drop usage, run into call-quality friction, or call retention once before canceling. By the time churn shows up in a monthly report, the revenue is already gone.
 
-Most "churn prediction" projects stop at a probability score. That's not useful to a retention team on its own — a retention agent doesn't need "82% churn probability," they need to know **who to call, why they're at risk, and what offer will actually change their mind, before they spend the discount budget finding out.**
+Most churn projects stop at a raw probability score. A retention agent doesn't just need "77.8% churn probability" — they need to know **who to prioritize by expected revenue at risk, why they are leaving, and whether a specific offer (like a handset upgrade) will actually move the needle before spending retention budget.**
 
 This API answers all three.
 
@@ -21,110 +22,120 @@ This API answers all three.
 
 ## Why This Isn't "Just Another Churn Predictor"
 
-The Telco Churn dataset is one of the most-repeated projects in ML portfolios — a scan of public repositories turns up hundreds of near-identical entries: EDA notebook, one-hot encoding, a Logistic Regression / XGBoost / LightGBM comparison, a confusion matrix, sometimes a Flask or Streamlit demo. A handful go further with Airflow/Kafka/Spark pipelines aimed at engineering scale, not business usability. Almost none pair the prediction with an LLM-generated explanation, a "what happens if I make this offer" ROI simulator, or a deployed multi-endpoint API a CRM could actually call. That gap is where this project sits deliberately:
+Most portfolio churn projects stop at a 7K-row notebook with SMOTE, default `0.50` thresholds, and a confusion matrix. This project upgrades to the **51,047-row Cell2Cell** behavioral telecom dataset and ships as a production-tested, calibrated FastAPI service:
 
-| Typical churn project         | This project                                                                                                        |
-|-------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| Notebook only                 | Deployed REST API                                                                                                   |
-| "82% probability"             | "82% probability, driven by month-to-month contract + fiber optic service, ₹930/year at risk, call within 48 hours" |
-| Black-box prediction          | SHAP-attributed, per-customer explanation                                                                           |
-| No plain-English layer        | Groq LLM (`llama-3.1-8b-instant`) translates SHAP output into a sentence a non-technical account manager can read   |
-| No "what to do about it"      | **What-If ROI Simulator** — tests a specific retention offer *before* it's offered                                  |
-| Single-customer only          | Vectorized batch endpoint scores up to 100 customers in **~31 ms**, ranked, with an executive summary               |
-| Accuracy-framed               | Revenue-framed — every prediction is tied to ₹ at risk, not just a probability                                      |
-| Silent failure if LLM is down | Graceful fallback — the core prediction still returns even if Groq is unreachable                                   |
-
-The differentiator isn't the model — XGBoost on the Telco dataset is a solved problem. The differentiator is that this ships as something a retention team could actually use on Monday morning.
+| Typical churn project | This project |
+|---|---|
+| Notebook only | Deployed FastAPI REST service on Render |
+| "77.8% probability" | "77.8% probability (`HIGH`), driven by `PercChangeMinutes` + `MonthlyMinutes` + `RetentionCalls`, `$397/year` at risk, offer handset upgrade/credit within 48h" |
+| Black-box prediction | Exact `TreeExplainer` SHAP attributions per customer |
+| No plain-English layer | Groq LLM translates SHAP drivers into a concise brief for a retention agent |
+| SMOTE distorting probabilities | Leak-free OOF threshold tuning on the real class distribution — calibrated out of the box |
+| 57+ noisy raw columns | SHAP pruning ablation cut 71 encoded features $\rightarrow$ **30 features** (28 raw API inputs) with zero AUC loss |
+| No "what to do about it" | **What-If ROI Simulator** — tests a retention intervention *before* offering it |
+| Single-customer only | Vectorized `/predict/batch` scores 100 customers in **53.5 ms** locally (**1.03 s** live on Render) with an executive summary |
+| Silent failure if LLM is down | Graceful fallback — core ML + SHAP predictions still return if Groq is unavailable |
 
 ---
 
 ## Dataset
 
-**Kaggle Telco Customer Churn** — 7,043 customers, 26.5% churn rate, 19 predictor features (excluding customer ID and the Churn target) covering demographics, account details (tenure, contract, billing), and subscribed services (internet, streaming, security add-ons).
+**Cell2Cell Telecom Churn** — **51,047 customers** (`40,837` train / `10,210` untouched test), **28.8% churn rate**, and 57 raw behavioral, billing, and equipment columns (usage minutes, month-over-month usage changes, dropped/blocked calls, overage minutes, equipment age, retention calls, credit tier, and household attributes).
+
+After feature engineering and a 5-fold out-of-fold SHAP pruning ablation, the production pipeline retains **30 features** (**28 raw API inputs**), capturing **88.3% of cumulative SHAP importance** while cutting encoded dimensionality by **58%** and eliminating high-cardinality noise like `ServiceArea`.
 
 ---
 
 ## Architecture
 
 ```
-Raw CSV (Kaggle)
+Raw CSV (Cell2Cell — 51,047 × 57)
       │
       ▼
-preprocess.py ──► ColumnTransformer (OneHotEncoder + StandardScaler + SimpleImputer)
-      │            + SMOTE (train set only, applied AFTER split to prevent leakage)
+src/preprocess.py ──► Cleaning (CreditRating regex, disguised 0/Unknown nulls, MaritalStatus_missing)
+      │                + FeatureEngineer (4 behavioral ratios: equipment_age_ratio, overage_ratio,
+      │                  dropped_blocked_rate, active_sub_ratio)
+      │                + ColumnTransformer (SimpleImputer + StandardScaler, remainder="drop")
       ▼
-      26 engineered features ──► preprocessor.pkl
+      30 synced features ──► models/preprocessor.pkl
       │
       ▼
-train.py ──► XGBoost + RandomizedSearchCV (5-fold StratifiedKFold, 20 iterations)
-      │       Threshold tuned on Precision-Recall curve (not default 0.5)
-      │       SHAP TreeExplainer fit on final model
+src/train.py ──► Regularized XGBoost (unweighted)
+      │           + Leak-free 5-fold OOF Precision-Recall threshold tuning (0.2487)
+      │           + Calibrated 3-tier risk boundaries (0.25 / 0.45)
       ▼
-      churn_model.pkl + shap_explainer.pkl + model_metadata.json
+      models/churn_model.pkl + models/model_metadata.json
       │
       ▼
-predict.py ──► @lru_cache in-memory artifact caching + vectorized batch matrix inference
-      │         (preprocessing, predict_proba, SHAP TreeExplainer) + ₹ revenue framing
+src/predict.py ──► @lru_cache startup caching (preprocessor, model, SHAP TreeExplainer, metadata)
+      │             + Vectorized batch matrix inference + $ expected revenue-at-risk framing
       ▼
-main.py (FastAPI) ──► Startup lifespan warmup, 4 endpoints, optional Groq LLM layer
+api/main.py (FastAPI) ──► Lifespan warmup, 4 endpoints, Pydantic v2 validation, optional Groq LLM
       │
       ▼
-Render (deployed, public URL)
+Render (deployed, public HTTPS) + Offline pytest suite (12 end-to-end tests)
 ```
 
 ---
 
-## Model Selection & Performance
+## Model Selection, Pruning & Calibration
 
-Three models were evaluated: **Logistic Regression** (baseline, for interpretable coefficients), **XGBoost**, and **LightGBM**. XGBoost was selected as the final production model based on cross-validated performance and minority-class precision-recall separation on this dataset size — LightGBM's main advantage (training speed at large scale via histogram-based splitting) doesn't materialize on a 7K-row dataset, where XGBoost's exact-greedy splits achieved higher **PR-AUC (`0.638` vs. `0.626` Logistic Regression baseline and `0.831` LightGBM ROC-AUC)**. LightGBM remains the better choice at a larger scale (100K+ rows), and is a natural upgrade path if this pipeline is later applied to a bigger customer base.
+### 1. Fair 3-Model Comparison & Selection
+Three unweighted models were compared on the real 28.8% churn distribution with leak-free 5-fold OOF threshold tuning:
+* **Logistic Regression:** Collapsed to the majority baseline at `0.50` (`0.615` ROC-AUC, `0.380` PR-AUC; `0.1986` Brier at OOF $t=0.231$).
+* **LightGBM (Tuned):** `0.679` ROC-AUC, `0.460` PR-AUC, `0.1878` Brier (`num_leaves=100`, `max_depth=-1`).
+* **XGBoost (Tuned — Selected):** Statistically tied with LightGBM while achieving the same accuracy with shallower, cleaner trees (`max_depth=4`), making it better suited for low-latency FastAPI + `TreeExplainer` serving.
 
-**Final model: XGBoost Classifier**
+### 2. Feature Pruning Ablation (`71` $\rightarrow$ `30` Features)
+Running 5-fold OOF CV across `71, 40, 30, 25, 20, 15, 10` SHAP-ranked features peaked at **$k = 30$** (`0.6841` OOF ROC-AUC vs. `0.6838` full; `0.1869` OOF Brier vs. `0.1870` full), with noticeable degradation below $k = 25$. Four of five engineered ratios (`equipment_age_ratio`, `overage_ratio`, `dropped_blocked_rate`, `active_sub_ratio`) and `MaritalStatus_missing` landed in the Top 24.
 
-| Metric | Value | What it means for the business |
+### 3. Final Production Metrics (Untouched `X_test`, 10,210 Rows)
+
+| Metric | Value | Business Meaning |
 |---|---|---|
-| ROC-AUC | **0.838** | Strong overall ranking separation between customers who churn and who don't |
-| PR-AUC | **0.638** *(vs. 0.265 random / 0.626 LR)* | Strong minority-class precision-recall performance on imbalanced 26.5% churn data |
-| Recall @ threshold | **78.9%** *(up from 64.2% @ 0.50)* | Catches ~4 out of every 5 customers who actually churn |
-| Precision @ threshold | **52.3%** | About half of flagged customers genuinely churn — acceptable tradeoff, since the cost of an unnecessary retention call is far lower than the cost of missing a real churner |
-| F1 Score | **0.629** | Balanced view of the precision/recall tradeoff |
-| Decision threshold | **0.308** (not 0.5) | Tuned deliberately — see "Challenges" below |
+| **ROC-AUC** | **0.6801** | Consistent ranking separation on noisy real-world behavioral telecom data |
+| **PR-AUC** | **0.4601** *(vs. 0.288 random)* | Strong minority-class lift over the 28.8% base churn rate |
+| **Brier Score** | **0.1876** *(vs. 0.2051 dummy)* | Well-calibrated probabilities without extra calibration wrappers |
+| **Recall @ OOF threshold** | **76.7%** *(up from 13.2% @ 0.50)* | Catches **2,256 of 2,942** churners (vs. 387 at default `0.50`) |
+| **Precision @ OOF threshold** | **37.1%** | Broad automated-outreach net; top-decile targeting reaches **56.1% precision** (**1.95× lift**) |
+| **F1 Score** | **50.0%** | Balanced operating point at OOF-tuned threshold **`0.2487`** |
 
-**Hyperparameters (via RandomizedSearchCV, 5-fold StratifiedKFold, 20 iterations):**
-```
-n_estimators: 400
-max_depth: 4
-learning_rate: 0.05
-subsample: 0.9
-colsample_bytree: 0.8
-min_child_weight: 3
-```
+**Retention Targeting Lift (`X_test`):**
+* **Top 10% riskiest customers:** `56.1%` precision (**1.95× lift**), capturing `19.5%` of all churners.
+* **Top 20% riskiest customers:** Captures `34.2%` of all churners (**1.71× lift**).
 
-**Top churn drivers (SHAP, aggregate):** Month-to-month contract, Fiber optic internet service, short tenure — consistent with the EDA findings.
+**Probability Calibration Across Risk Tiers (`X_test`):**
+* **LOW (`< 25%`):** `16.9%` predicted vs. `16.4%` actual churn
+* **MEDIUM (`25% – 45%`):** `33.4%` predicted vs. `33.3%` actual churn
+* **HIGH (`>= 45%`):** `53.9%` predicted vs. `55.5%` actual churn
+
+**Hyperparameters (`XGBClassifier`):**
+```python
+n_estimators = 400
+max_depth = 4
+learning_rate = 0.05
+subsample = 0.9
+colsample_bytree = 0.8
+min_child_weight = 3
+```
 
 ---
 
 ## Benchmark Evaluation & Latency Optimization
 
-To validate production readiness beyond notebook accuracy, the FastAPI service was benchmarked end-to-end using `httpx` and `time.perf_counter()` across 100 single-profile requests (`POST /predict?explain=false`) and 20 batch runs of 100 profiles each (`POST /predict/batch`), measuring median (p50) and tail (p95) latency.
+To validate production readiness beyond offline accuracy, the FastAPI service was benchmarked end-to-end with `explain=false` (preprocessing + 30-feature XGBoost + exact `TreeExplainer` SHAP, warm server) on both localhost and the live Render Free Tier deployment.
 
-### Profiling & Optimization Story
+### Key Serving Optimizations
+* **In-Memory Caching + Startup Warmup:** `@lru_cache(maxsize=1)` inside `load_artifacts()` pre-loads `preprocessor.pkl`, `churn_model.pkl`, `model_metadata.json`, and initializes `shap.TreeExplainer(model)` once during FastAPI's `lifespan` startup hook.
+* **Vectorized Matrix Inference:** `run_batch_prediction()` runs a single batched `DataFrame` $\rightarrow$ `ColumnTransformer` $\rightarrow$ `predict_proba` $\rightarrow$ `TreeExplainer.shap_values` pass; single predictions reuse the same path as a 1-row batch.
+* **Non-Blocking Sync Routes & Decoupled LLM:** Prediction routes run as synchronous `def` endpoints (offloaded to FastAPI's threadpool) with optional `explain: bool = True` on `/predict` and `include_explanations: bool = False` by default on `/predict/batch`.
 
-Initial baseline profiling uncovered two classic ML serving bottlenecks:
-1. **Repeated Disk I/O:** `load_artifacts()` unpickled `preprocessor.pkl`, `churn_model.pkl`, and `shap_explainer.pkl` (400 XGBoost trees) from disk on every single API call—causing a `~376 ms` median single-request latency even without LLM calls.
-2. **Row-by-Row Batch Loop:** `predict_batch()` looped over each customer sequentially, reloading all three `.pkl` files 100 times and running 100 separate single-row DataFrame transforms and SHAP tree traversals—taking **14.85 seconds** per 100-profile batch.
+### Verified Latency Results (30-Feature Cell2Cell Model, Warm Server)
 
-**Engineering Fixes Applied:**
-* **In-Memory Caching + Startup Warmup:** Decorated `load_artifacts()` with `@lru_cache(maxsize=1)` and pre-warmed the artifacts inside FastAPI's `lifespan` startup hook so models stay resident in RAM with zero cold-start overhead on incoming requests.
-* **Vectorized Matrix Inference (`run_batch_prediction`):** Replaced row-by-row processing with a single batched `pd.DataFrame` $\rightarrow$ `ColumnTransformer.transform()` $\rightarrow$ `model.predict_proba()` $\rightarrow$ `shap_explainer.shap_values()` matrix pass, and unified single predictions as a 1-row batch (`run_batch_prediction([customer_dict])[0]`).
-* **Decoupled LLM Latency:** Added an `explain: bool = True` query parameter on `POST /predict` and kept `include_explanations: bool = False` by default on `POST /predict/batch` so synchronous ML + SHAP scoring is never blocked by external LLM network calls unless explicitly requested.
-
-### Before vs. After Benchmark Results (Local Uvicorn, 3-Run Average)
-
-| Workload | Before Optimization (Median / p95) | After Optimization (Median / p95) | Speedup |
+| Workload (`explain=false`) | Localhost (Median / p95) | Render Live HTTPS (Median / p95) | Render Amortized / Customer |
 |---|---|---|---|
-| **Single Customer (`POST /predict?explain=false`, 100 runs)** | 376.2 ms / 445.9 ms | **17.3 ms / 28.3 ms** | **~22× faster** |
-| **Batch Scoring (`POST /predict/batch`, 100 profiles × 20 runs)** | 14,852.5 ms / 14,940.6 ms | **31.6 ms / 41.3 ms** | **~470× faster** |
-| **Single Customer + Live Groq LLM (`explain=true`)** | — | **~244 ms / ~286 ms** | End-to-end NL explanation |
+| **Single `POST /predict`** | **29.0 ms / 40.2 ms** | **397.3 ms / 435.2 ms** *(incl. cross-region RTT)* | 397.3 ms |
+| **Batch `POST /predict/batch` (100 profiles)** | **53.5 ms / 63.3 ms** | **1,032.9 ms / 1,284.6 ms** | **10.3 ms** (**38.5× faster** than sequential) |
 
 ---
 
@@ -132,207 +143,90 @@ Initial baseline profiling uncovered two classic ML serving bottlenecks:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/health` | GET | Liveness check + Groq availability status |
-| `/predict` | POST | Single customer — probability, risk tier, SHAP factors, plain-English explanation (`?explain=true/false`), revenue at risk |
-| `/predict/whatif` | POST | ROI simulator — test a specific retention offer before making it |
-| `/predict/batch` | POST | Vectorized bulk scoring for up to 100 customers in one call (~31 ms), ranked, with executive summary |
+| `/health` | `GET` | Liveness check + Groq availability status |
+| `/predict` | `POST` | Single customer — probability, calibrated risk tier, top 3 SHAP drivers, `$` revenue at risk, recommended action, and optional Groq explanation (`?explain=true/false`) |
+| `/predict/whatif` | `POST` | ROI simulator — validates proposed feature changes, runs before/after scoring in one batch, and quantifies churn reduction + protected annual revenue |
+| `/predict/batch` | `POST` | Vectorized bulk scoring for 1–100 customers with an executive summary (tier counts, average churn probability, annual revenue at risk, and top aggregate drivers) |
 
-### `POST /predict` — Sample Response
+### `POST /predict` — Sample Response (High-Risk Cell2Cell Profile)
 ```json
 {
-  "churn_probability": 0.8114,
-  "risk_level": "CRITICAL",
+  "churn_probability": 0.7782,
+  "risk_level": "HIGH",
   "top_factors": [
     {
-      "feature": "Contract_Month-to-month",
-      "impact": "+0.4985",
+      "feature_names": "PercChangeMinutes",
+      "impact": "+0.5913",
       "direction": "increases churn risk"
     },
     {
-      "feature": "InternetService_Fiber optic",
-      "impact": "+0.3041",
+      "feature_names": "MonthlyMinutes",
+      "impact": "+0.5759",
       "direction": "increases churn risk"
     },
     {
-      "feature": "MultipleLines_Yes",
-      "impact": "-0.2839",
-      "direction": "decreases churn risk"
+      "feature_names": "RetentionCalls",
+      "impact": "+0.5040",
+      "direction": "increases churn risk"
     }
   ],
-  "business_impact": "Expected revenue at risk: ₹930/year (₹96/month × 12 × 81% churn probability)",
-  "recommended_action": "Immediate retention call — offer contract upgrade + 20% discount",
-  "explanation": "This customer is at high risk of churning due to their month-to-month contract and fiber optic internet service, which increases the likelihood of them leaving. Their short tenure of just 3 months also suggests they may not be fully invested in our services."
+  "business_impact": "Expected revenue at risk: $397/year ($42/month × 12 × 78% churn probability)",
+  "recommended_action": "Immediate retention outreach — offer handset upgrade or loyalty credit within 48 hours",
+  "explanation": "This customer is at HIGH risk of churning after a sharp drop in monthly call minutes and multiple calls to the retention team, alongside an aging handset. Prioritize proactive outreach with a handset upgrade or loyalty credit."
 }
 ```
-
-Note the difference from a typical churn API response: this doesn't just return a number, it returns a *reason* and a *next action*, in the same call.
-
-### `POST /predict/batch` — Sample Response (3 customers)
-```json
-{
-    "predictions": [
-        {
-            "churn_probability": 0.8114,
-            "risk_level": "CRITICAL",
-            "top_factors": [
-                {
-                    "feature": "Contract_Month-to-month",
-                    "impact": "+0.4985",
-                    "direction": "increases churn risk"
-                },
-                {
-                    "feature": "InternetService_Fiber optic",
-                    "impact": "+0.3041",
-                    "direction": "increases churn risk"
-                },
-                {
-                    "feature": "MultipleLines_Yes",
-                    "impact": "-0.2839",
-                    "direction": "decreases churn risk"
-                }
-            ],
-            "business_impact": "Expected revenue at risk: ₹930/year (₹96/month × 12 × 81% churn probability)",
-            "recommended_action": "Immediate retention call — offer contract upgrade + 20% discount",
-            "explanation": "Model predicts 81.1% churn probability (CRITICAL risk). Primary driver: 'Contract_Month-to-month'. See top_factors for the complete breakdown."
-        },
-        {
-            "churn_probability": 0.0148,
-            "risk_level": "LOW",
-            "top_factors": [
-                {
-                    "feature": "Contract_Month-to-month",
-                    "impact": "-0.8584",
-                    "direction": "decreases churn risk"
-                },
-                {
-                    "feature": "tenure",
-                    "impact": "-0.6549",
-                    "direction": "decreases churn risk"
-                },
-                {
-                    "feature": "Contract_Two year",
-                    "impact": "-0.5092",
-                    "direction": "decreases churn risk"
-                }
-            ],
-            "business_impact": "Expected revenue at risk: ₹8/year (₹45/month × 12 × 1% churn probability)",
-            "recommended_action": "No action needed — customer relationship is healthy",
-            "explanation": "Model predicts 1.5% churn probability (LOW risk). Primary driver: 'Contract_Month-to-month'. See top_factors for the complete breakdown."
-        },
-        {
-            "churn_probability": 0.7347,
-            "risk_level": "HIGH",
-            "top_factors": [
-                {
-                    "feature": "Contract_Month-to-month",
-                    "impact": "+0.5973",
-                    "direction": "increases churn risk"
-                },
-                {
-                    "feature": "InternetService_Fiber optic",
-                    "impact": "+0.3274",
-                    "direction": "increases churn risk"
-                },
-                {
-                    "feature": "PaymentMethod_Electronic check",
-                    "impact": "+0.2350",
-                    "direction": "increases churn risk"
-                }
-            ],
-            "business_impact": "Expected revenue at risk: ₹620/year (₹70/month × 12 × 73% churn probability)",
-            "recommended_action": "Flag for retention team — personalised offer within 48 hours",
-            "explanation": "Model predicts 73.5% churn probability (HIGH risk). Primary driver: 'Contract_Month-to-month'. See top_factors for the complete breakdown."
-        }
-    ],
-    "summary": {
-        "total_customers": 3,
-        "critical_risk_count": 1,
-        "high_risk_count": 1,
-        "medium_risk_count": 0,
-        "low_risk_count": 1,
-        "average_churn_probability": 0.5203,
-        "total_annual_revenue_at_risk": 1990.2,
-        "top_churn_drivers": [
-            "Contract_Month-to-month",
-            "InternetService_Fiber optic",
-            "tenure"
-        ]
-    }
-}
-```
-A CRM can call this nightly against the full customer base and get a ranked worklist for the retention team each morning — no manual triage needed.
 
 ### `POST /predict/whatif` — The Core Differentiator
 
-Most churn tools stop at prediction. This endpoint answers the question that actually drives revenue decisions: **"If I make this specific change to this specific customer, is it worth it?"**
+Instead of stopping at a risk score, `/predict/whatif` answers: **"If we offer this customer a handset upgrade (`CurrentEquipmentDays: 30`) and resolve their usage drop (`PercChangeMinutes: 50.0`), how much does churn risk fall and how much annual revenue do we protect?"**
 
-Example scenario:
-> *"If I upgrade this customer from Month-to-month to a Two-year contract AND add Online Security, how much does churn risk drop? What annual revenue am I protecting by doing this?"*
-
-The endpoint takes the original customer profile plus a proposed set of changes, runs the model twice (before/after), and returns the delta in both churn probability and protected revenue — so a retention agent (or an automated CRM workflow) can evaluate an offer's ROI *before* it's made, not after.
-
-This turns the model from a passive scorer into an active decision tool — the kind of feature that separates a hireable AI engineer from someone who followed a Kaggle tutorial.
+The endpoint validates every key in `proposed_change` against the `CustomerInput` Pydantic schema (rejecting unknown or out-of-range fields with `422`), scores the baseline and proposed states in a single batched pass, and returns the exact probability delta and projected revenue protected per customer and at scale (100 similar customers).
 
 ---
 
-## Challenges & How They Were Solved
+## Engineering Challenges & How They Were Solved
 
-Real projects have friction. Documenting it honestly is more credible to a client or interviewer than pretending it was smooth.
-
-**1. Model selection wasn't obvious — XGBoost vs. LightGBM**
-LightGBM is the more "modern" choice and is widely adopted in production ML at scale (Microsoft's own recommendation for large tabular datasets), so it was tested seriously as the final candidate. In practice, on this dataset's size (~7K rows), LightGBM's leaf-wise growth didn't outperform XGBoost's depth-wise growth on ROC-AUC or PR-AUC, and XGBoost trained faster besides. Decision: use XGBoost for this dataset size, but treat LightGBM as the documented upgrade path if this pipeline is ever applied to a larger customer base (100K+ rows), where its histogram-based splitting starts to pay off.
-
-**2. Categorical noise: "No internet service" and "No phone service" vs. "No"**
-Several service columns (`OnlineSecurity`, `TechSupport`, `StreamingTV`, etc.) had three category values instead of two: `Yes`, `No`, and `No internet service`. Left as-is, one-hot encoding these created redundant, correlated columns — "No internet service" is really just a specific case of "No" for that feature, and having it as a separate category diluted the signal the model could learn from the true Yes/No split. Collapsing `No internet service` → `No` reduced noise and measurably cleaned up feature importance rankings.
-
-**3. Data leakage risk in the What-If Simulator**
-The first version of the what-if logic mutated the original customer dictionary in place when applying the "proposed changes" for simulation — which meant the "before" state was silently overwritten before the "before" prediction was made, or was contaminated for any later use of that same customer object. Fixed by using `customer.copy()` (a defensive shallow copy) before applying simulated changes, so the original profile stays intact for the baseline prediction and the modified version is fully isolated. This is a subtle bug that's easy to miss and easy to explain in an interview — it demonstrates actual engineering care, not just model-fitting.
-
-**4. API latency bottleneck on batch & single requests**
-Initial latency benchmarking revealed `~376 ms` single predictions and `~14.9 s` for 100-profile batches due to repeated `.pkl` unpickling on every request and sequential row-by-row inference. Caching artifacts at startup (`@lru_cache` + FastAPI `lifespan`) and vectorizing preprocessing, `predict_proba`, and SHAP `TreeExplainer` across the full batch matrix cut 100-profile batch latency by **~470×** to **31.6 ms** median.
-
-**5. Risk-tier boundary gaps & provider configuration**
-Non-contiguous range checks (`0.79 >= prob >= 0.60` and `0.59 >= prob >= threshold`) left gaps (`0.79–0.80` and `0.59–0.60`) where high-risk probabilities could fall through to `"LOW"`. Simplified to clean descending `>=` thresholds (`0.80`, `0.60`, `threshold`) and standardized Groq environment configuration (`GROQ_API_KEY` / `llama-3.1-8b-instant`).
-
----
-
-## Business Impact
-
-Applied across a customer base at this dataset's churn rate (~26.5%) and average monthly revenue per customer, the model's recall (78.9%) means the retention team can act on roughly 4 out of every 5 customers who would otherwise leave — before they leave. Framed the way this project frames every prediction: not "84% ROC-AUC," but **rupees protected per month**, because that's the number that gets a retention team's budget approved.
+1. **Removing SMOTE for Calibrated Probabilities:** Because Cell2Cell has a 28.8% churn rate, SMOTE distorted predicted probabilities and broke expected-revenue-at-risk math. Removing SMOTE and tuning the decision threshold via leak-free 5-fold OOF `cross_val_predict` kept probabilities calibrated (`0.1876` Brier) while lifting recall from `13.2%` to `76.7%`.
+2. **Syncing Training & Serving After Feature Pruning (`71` $\rightarrow$ `30`):** Rather than keeping a bloated 71-column preprocessor and slicing indices at inference, the 30-feature cut was baked directly into `src/preprocess.py`. Only the 28 required raw fields enter the API, and `pytest` asserts exact feature parity across `preprocessor.pkl`, `churn_model.pkl`, `model_metadata.json`, and `CustomerInput`.
+3. **`__main__.FeatureEngineer` Pickle Trap:** Running `src/preprocess.py` directly pickled the custom `FeatureEngineer` transformer under `__main__`, causing `AttributeError` when loaded by `src.predict` or `uvicorn`. Fixed by ensuring `FeatureEngineer` is serialized under its real module path (`src.*`) and guarded by an automated unit test.
+4. **Render Deployment & `scikit-learn` Artifact Compatibility:** Unpinned `requirements.txt` installed `scikit-learn 1.10.0` on Render while `preprocessor.pkl` was serialized with `1.5.0`, breaking `ColumnTransformer` unpickling (`_RemainderColsList`). Pinning exact runtime ML versions and upgrading `pip` in the Render build command resolved both Rust/`maturin` wheel fallbacks and artifact version drift.
 
 ---
 
 ## Tech Stack
 
-Python · FastAPI · XGBoost · scikit-learn · SHAP · SMOTE (imbalanced-learn) · Groq API · Pydantic · Render
+Python 3.12 · FastAPI · Pydantic v2 · XGBoost · scikit-learn · SHAP · Groq API · pytest · Render
 
 ---
 
 ## Known Limitations
 
-- Free-tier hosting (Render) spins down after ~15 minutes of inactivity; first request after idle takes 30–50 seconds to wake up.
-- Trained on Telco-industry data specifically — the feature set (contract type, internet service, streaming add-ons) would need adapting for other verticals (SaaS, e-commerce subscriptions).
-- Precision of 52.3% means roughly half of flagged "at-risk" customers won't actually churn — an intentional tradeoff favoring recall, but worth knowing before budgeting retention offers at scale.
-- LightGBM was evaluated but not deployed; revisit if this pipeline is scaled to a significantly larger customer base.
+* Render's free tier spins down after ~15 minutes of inactivity; the first cold request takes ~30–50 seconds before returning to warm latency (~397 ms over public HTTPS).
+* Features are specific to telecom behavioral data (minutes of use, dropped/blocked calls, handset age, retention calls) and would require domain-specific feature engineering for other subscription verticals.
+* At the F1-optimal threshold (`0.2487`), precision is `37.1%` — appropriate for low-cost automated outreach, while high-touch retention discounts should target the calibrated `HIGH` tier (`>= 45%`) or Top 10–20% lift buckets ranked by expected revenue at risk.
 
 ---
 
-## Run Locally
+## Run Locally & Test
 
 ```bash
+# 1. Install dependencies
 pip install -r requirements.txt
+
+# 2. (Optional) Re-run preprocessing & training on Cell2Cell data
+python -m src.preprocess
+python -m src.train
+
+# 3. Run the offline end-to-end test suite (12 tests)
+python -m pytest -v
+
+# 4. Start the FastAPI server
 uvicorn api.main:app --reload
 ```
 
-Run the latency benchmark suite (with the server running):
-```bash
-python -m src.benchmark_eval
-```
-
-API docs (interactive): `http://localhost:8000/docs`
+Interactive Swagger docs: `http://localhost:8000/docs`
 
 ## Live Demo
 
-API: `https://customer-churn-predictor-hju5.onrender.com/docs`
-
-GitHub: `https://github.com/OmsinghThakur09/Customer-churn-predictor-api`
+* **API:** [https://customer-churn-predictor-hju5.onrender.com/docs](https://customer-churn-predictor-hju5.onrender.com)
+* **GitHub:** [https://github.com/OmsinghThakur09/Customer-churn-predictor-api](https://github.com/OmsinghThakur09/Customer-churn-predictor-api)
